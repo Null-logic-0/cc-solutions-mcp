@@ -103,3 +103,10 @@ describe(`${TOOL_NAME} over MCP`, () => {
     assert.match(textOf(result), /GitHub could not be reached/);
   });
 });
+
+describe('server metadata', () => {
+  it('sends instructions that name the tool, so agents using tool search can find it', async () => {
+    const { client } = await connectTestClient(serveSnapshot);
+    assert.match(client.getInstructions() ?? '', new RegExp(TOOL_NAME));
+  });
+});
