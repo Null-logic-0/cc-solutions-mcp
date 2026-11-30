@@ -3,7 +3,18 @@
   "options": { "typeAware": true },
   "categories": { "correctness": "error", "suspicious": "warn" },
   "rules": {
-    "typescript/no-floating-promises": "error",
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          {
+            "from": "package",
+            "package": "node:test",
+            "name": ["describe", "it", "test", "before", "after"]
+          }
+        ]
+      }
+    ],
     "typescript/no-misused-promises": "error",
     "typescript/await-thenable": "error",
     "no-console": ["error", { "allow": ["error", "warn"] }]

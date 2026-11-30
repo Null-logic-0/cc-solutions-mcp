@@ -2,9 +2,7 @@
   "compilerOptions": {
     "target": "esnext",
     "module": "nodenext",
-    "rootDir": "src",
-    "outDir": "dist",
-    "sourceMap": true,
+    "noEmit": true,
 
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
@@ -18,5 +16,5 @@
     "types": ["node"],
     "skipLibCheck": true
   },
-  "include": ["src"]
+  "include": ["src", "test", "scripts"]
 }

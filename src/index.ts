@@ -1,7 +1,8 @@
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { createServer } from './server.ts';
+import { fetchText } from './services/shared-solutions.ts';
 
-const handle = serveStdio(createServer, {
+const handle = serveStdio(() => createServer({ fetchText }), {
   onerror: (error) => console.error('[cc-solutions-mcp] transport error:', error),
 });
 
