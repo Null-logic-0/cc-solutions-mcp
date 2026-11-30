@@ -1,8 +1,9 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
-import { parseChallengeIndex } from '../services/challenge-index.ts';
+import type { Logger } from '../lib/logger.ts';
+import { toToolError } from '../lib/tool-errors.ts';
+import type { ChallengeCatalog } from '../services/challenge-catalog.ts';
 import { searchChallenges, type ChallengeMatch } from '../services/challenge-search.ts';
-import { README_URL, type FetchText } from '../services/shared-solutions.ts';
 
 export const TOOL_NAME = 'CodingChallengesSolutionFinder';
 
@@ -15,7 +16,7 @@ const inputSchema = z.object({
     .describe('Full or partial Coding Challenge name, e.g. "redis", "json parser" or "load bal"'),
 });
 
-const outputSchema = z.object({
+export const outputSchema = z.object({
   query: z.string(),
   matches: z.array(
     z.object({
@@ -24,26 +25,34 @@ const outputSchema = z.object({
       rawUrl: z.string().describe('Raw Markdown of that page'),
     }),
   ),
+  stale: z
+    .boolean()
+    .describe('True if GitHub was unreachable and an older copy of the index was used'),
+  indexFetchedAt: z.string().describe('When the challenge index was fetched (ISO 8601)'),
 });
 
 type FinderOutput = z.infer<typeof outputSchema>;
 
 function formatText(output: FinderOutput): string {
+  const staleNote = output.stale
+    ? `\n\nNote: GitHub could not be reached, so these results come from a copy fetched at ${output.indexFetchedAt}.`
+    : '';
   if (output.matches.length === 0) {
-    return `No Coding Challenge matching "${output.query}" is listed in the Shared Solutions repository.`;
+    return `No Coding Challenge matching "${output.query}" is listed in the Shared Solutions repository.${staleNote}`;
   }
   const lines = output.matches.map((m, i) => `${i + 1}. ${m.title}: ${m.url}`);
-  return [`Shared solutions for "${output.query}":`, ...lines].join('\n');
+  return [`Shared solutions for "${output.query}":`, ...lines].join('\n') + staleNote;
 }
 
-function toOutput(query: string, matches: ChallengeMatch[]): FinderOutput {
-  return {
-    query,
-    matches: matches.map(({ challenge: { title, url, rawUrl } }) => ({ title, url, rawUrl })),
-  };
+function toMatches(matches: ChallengeMatch[]): FinderOutput['matches'] {
+  return matches.map(({ challenge: { title, url, rawUrl } }) => ({ title, url, rawUrl }));
 }
 
-export function registerSolutionFinderTool(server: McpServer, fetchText: FetchText): void {
+export function registerSolutionFinderTool(
+  server: McpServer,
+  catalog: ChallengeCatalog,
+  logger: Logger,
+): void {
   server.registerTool(
     TOOL_NAME,
     {
@@ -57,21 +66,18 @@ export function registerSolutionFinderTool(server: McpServer, fetchText: FetchTe
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     async ({ challenge }) => {
-      const markdown = await fetchText(README_URL);
-      const challenges = parseChallengeIndex(markdown);
-
-      if (challenges.length === 0) {
-        return {
-          content: [{ type: 'text', text: 'The Shared Solutions README had no challenge list.' }],
-          isError: true,
+      try {
+        const snapshot = await catalog.load();
+        const output: FinderOutput = {
+          query: challenge,
+          matches: toMatches(searchChallenges(snapshot.challenges, challenge)),
+          stale: snapshot.stale,
+          indexFetchedAt: snapshot.fetchedAt.toISOString(),
         };
+        return { content: [{ type: 'text', text: formatText(output) }], structuredContent: output };
+      } catch (error) {
+        return toToolError(error, logger, { tool: TOOL_NAME, query: challenge });
       }
-
-      const output = toOutput(challenge, searchChallenges(challenges, challenge));
-      return {
-        content: [{ type: 'text', text: formatText(output) }],
-        structuredContent: output,
-      };
     },
   );
 }

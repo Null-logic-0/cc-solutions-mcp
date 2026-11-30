@@ -1,1 +1,4 @@
 package-lock.json
+
+# Frozen copies of external data: must stay byte-for-byte identical
+test/fixtures/

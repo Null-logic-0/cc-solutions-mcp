@@ -1,15 +1,32 @@
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { createLogger, parseLogLevel } from './lib/logger.ts';
 import { createServer } from './server.ts';
-import { fetchText } from './services/shared-solutions.ts';
+import { createFetchText } from './services/http.ts';
 
-const handle = serveStdio(() => createServer({ fetchText }), {
-  onerror: (error) => console.error('[cc-solutions-mcp] transport error:', error),
+const logger = createLogger({ level: parseLogLevel(process.env.LOG_LEVEL) });
+const fetchText = createFetchText({ logger });
+
+const handle = serveStdio(() => createServer({ fetchText, logger }), {
+  onerror: (error) => logger.error('transport.error', { error }),
+});
+
+function exitAfterFlush(code: number): void {
+  process.stderr.write('', () => process.exit(code));
+}
+
+process.on('uncaughtException', (error) => {
+  logger.error('process.uncaught_exception', { error });
+  exitAfterFlush(1);
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error('process.unhandled_rejection', { error: reason });
+  exitAfterFlush(1);
 });
 
 function shutdown(signal: NodeJS.Signals): void {
-  console.error(`[cc-solutions-mcp] ${signal} received, shutting down`);
+  logger.info('server.shutdown', { signal });
   handle.close().catch((error: unknown) => {
-    console.error('[cc-solutions-mcp] error during shutdown:', error);
+    logger.error('server.shutdown_failed', { error });
     process.exitCode = 1;
   });
 }
@@ -17,4 +34,4 @@ function shutdown(signal: NodeJS.Signals): void {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-console.error('[cc-solutions-mcp] running on stdio');
+logger.info('server.started', { transport: 'stdio' });
