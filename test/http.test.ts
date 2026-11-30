@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { AppError } from '../src/lib/errors.ts';
-import { createFetchText, parseRetryAfter } from '../src/services/http.ts';
+import {
+  createConditionalFetch,
+  createFetchText,
+  parseMaxAge,
+  parseRetryAfter,
+} from '../src/services/http.ts';
 import { captureLogger } from './helpers.ts';
 
 const URL_UNDER_TEST = 'https://example.test/README.md';
@@ -116,9 +121,9 @@ describe('createFetchText', () => {
     await assert.rejects(fetchText(URL_UNDER_TEST), isCode('UPSTREAM_TIMEOUT'));
   });
 
-  it('rejects non-text content, empty bodies and oversized bodies without retrying', async () => {
-    const html = new Response('<html>', { headers: { 'content-type': 'application/json' } });
-    for (const response of [html, text('   '), text('x'.repeat(50))]) {
+  it('rejects non-textual content, empty bodies and oversized bodies without retrying', async () => {
+    const binary = new Response('PNG', { headers: { 'content-type': 'image/png' } });
+    for (const response of [binary, text('   '), text('x'.repeat(50))]) {
       const { fakeFetch, calls } = scriptedFetch(response);
       await assert.rejects(
         fetchTextWith(fakeFetch, { maxBytes: 10 }).fetchText(URL_UNDER_TEST),
@@ -146,5 +151,73 @@ describe('parseRetryAfter', () => {
     assert.equal(parseRetryAfter('Mon, 30 Nov 2026 10:00:30 GMT', now), 30_000);
     assert.equal(parseRetryAfter('soon', now), undefined);
     assert.equal(parseRetryAfter(null, now), undefined);
+  });
+});
+
+describe('createConditionalFetch', () => {
+  it('sends If-None-Match and reports a 304 as not-modified, with the new max-age', async () => {
+    let sentHeaders: Headers | undefined;
+    const fakeFetch: typeof fetch = (_input, init) => {
+      sentHeaders = new Headers(init?.headers);
+      return Promise.resolve(
+        new Response(null, { status: 304, headers: { 'cache-control': 'max-age=300' } }),
+      );
+    };
+    const { logger } = captureLogger();
+    const conditionalFetch = createConditionalFetch({ logger, fetch: fakeFetch });
+    const result = await conditionalFetch(URL_UNDER_TEST, { etag: '"v1"' });
+    assert.deepEqual(result, { kind: 'not-modified', maxAgeMs: 300_000 });
+    assert.equal(sentHeaders?.get('if-none-match'), '"v1"');
+  });
+
+  it('returns the body together with its ETag and max-age', async () => {
+    const { fakeFetch } = scriptedFetch(
+      text('# README', 200, { etag: '"abc"', 'cache-control': 'public, max-age=60' }),
+    );
+    const { logger } = captureLogger();
+    const result = await createConditionalFetch({ logger, fetch: fakeFetch })(URL_UNDER_TEST);
+    assert.deepEqual(result, { kind: 'fresh', body: '# README', etag: '"abc"', maxAgeMs: 60_000 });
+  });
+});
+
+describe('parseMaxAge', () => {
+  it('reads max-age and treats no-store/no-cache as zero', () => {
+    assert.equal(parseMaxAge('max-age=300'), 300_000);
+    assert.equal(parseMaxAge('public, Max-Age=60'), 60_000);
+    assert.equal(parseMaxAge('no-cache'), 0);
+    assert.equal(parseMaxAge('private'), undefined);
+    assert.equal(parseMaxAge(null), undefined);
+  });
+});
+
+describe('GitHub-specific HTTP handling', () => {
+  it('accepts JSON responses', async () => {
+    const json = new Response('[]', {
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+    const { fakeFetch } = scriptedFetch(json);
+    assert.equal(await fetchTextWith(fakeFetch).fetchText(URL_UNDER_TEST), '[]');
+  });
+
+  it('turns a GitHub rate-limit 403 into a retryable error with the reset time, and does not wait an hour', async () => {
+    const resetInOneHour = String(Math.floor(Date.now() / 1000) + 3600);
+    const limited = text('limit', 403, {
+      'x-ratelimit-remaining': '0',
+      'x-ratelimit-reset': resetInOneHour,
+    });
+    const { fakeFetch, calls } = scriptedFetch(limited);
+    await assert.rejects(fetchTextWith(fakeFetch).fetchText(URL_UNDER_TEST), (error) => {
+      assert.ok(error instanceof AppError);
+      assert.equal(error.retryable, true);
+      assert.ok((error.retryAfterMs ?? 0) > 3_500_000);
+      assert.match(error.message, /rate-limiting.*60 min/);
+      return true;
+    });
+    assert.equal(calls.length, 1);
+  });
+
+  it('explains a rejected token', async () => {
+    const { fakeFetch } = scriptedFetch(text('bad credentials', 401));
+    await assert.rejects(fetchTextWith(fakeFetch).fetchText(URL_UNDER_TEST), /GITHUB_TOKEN/);
   });
 });

@@ -1,8 +1,9 @@
 import { AppError, isAppError } from '../lib/errors.ts';
 import type { Logger } from '../lib/logger.ts';
 import { parseChallengeIndex, type Challenge } from './challenge-index.ts';
+import { titleFromPath } from './github-api.ts';
 import type { FetchText } from './http.ts';
-import { README_URL } from './shared-solutions.ts';
+import { HTML_BASE_URL, RAW_BASE_URL, README_URL } from './shared-solutions.ts';
 
 export interface CatalogSnapshot {
   challenges: Challenge[];
@@ -18,21 +19,53 @@ export interface ChallengeCatalog {
 export interface ChallengeCatalogOptions {
   fetchText: FetchText;
   logger: Logger;
+  /**
+   * Optional second source: every solutions page in the repository (GitHub API).
+   * Pages it finds that the README doesn't link are added to the catalog.
+   */
+  listSolutionPages?: () => Promise<string[]>;
   now?: () => Date;
+}
+
+/** Challenges for solution pages the README doesn't link, titled from their file names. */
+export function unlistedChallenges(listed: Challenge[], paths: string[]): Challenge[] {
+  const known = new Set(listed.map((c) => c.path));
+  return paths
+    .filter((path) => !known.has(path))
+    .map((path) => ({
+      title: titleFromPath(path),
+      path,
+      url: new URL(path, HTML_BASE_URL).href,
+      rawUrl: new URL(path, RAW_BASE_URL).href,
+    }));
 }
 
 /** Loads the challenge list, falling back to the last good copy when GitHub has an expected failure. */
 export function createChallengeCatalog({
   fetchText,
   logger,
+  listSolutionPages,
   now = () => new Date(),
 }: ChallengeCatalogOptions): ChallengeCatalog {
+  /** The extra source is best-effort: if it fails, the README alone is still a good answer. */
+  async function listPagesOrNothing(): Promise<string[]> {
+    if (!listSolutionPages) return [];
+    try {
+      return await listSolutionPages();
+    } catch (error) {
+      if (!isAppError(error)) throw error;
+      logger.warn('catalog.page_listing_unavailable', { code: error.code });
+      return [];
+    }
+  }
+
   let lastGood: { challenges: Challenge[]; fetchedAt: Date } | undefined;
 
   async function loadFresh(): Promise<{ challenges: Challenge[]; fetchedAt: Date }> {
-    const markdown = await fetchText(README_URL);
-    const challenges = parseChallengeIndex(markdown);
-    if (challenges.length === 0) {
+    // Both sources in parallel: total latency is the slower one, not the sum.
+    const [markdown, pagePaths] = await Promise.all([fetchText(README_URL), listPagesOrNothing()]);
+    const listed = parseChallengeIndex(markdown);
+    if (listed.length === 0) {
       throw new AppError(
         'UNEXPECTED_FORMAT',
         'The Shared Solutions README no longer contains a challenge list this server can read. ' +
@@ -43,7 +76,11 @@ export function createChallengeCatalog({
         },
       );
     }
-    return { challenges, fetchedAt: now() };
+    const unlisted = unlistedChallenges(listed, pagePaths);
+    if (unlisted.length > 0) {
+      logger.debug('catalog.unlisted_pages', { count: unlisted.length });
+    }
+    return { challenges: [...listed, ...unlisted], fetchedAt: now() };
   }
 
   return {

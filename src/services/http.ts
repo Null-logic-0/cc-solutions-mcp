@@ -2,7 +2,12 @@ import { AppError, isAppError } from '../lib/errors.ts';
 import type { Logger } from '../lib/logger.ts';
 import { withRetry, type RetryOptions } from '../lib/retry.ts';
 
-export type FetchText = (url: string) => Promise<string>;
+export interface RequestOptions {
+  /** Extra request headers, e.g. Accept or Authorization for the GitHub API. */
+  headers?: Record<string, string>;
+}
+
+export type FetchText = (url: string, options?: RequestOptions) => Promise<string>;
 
 export interface FetchTextOptions {
   logger: Logger;
@@ -74,18 +79,38 @@ async function discardBody(response: Response): Promise<void> {
   }
 }
 
+/** GitHub signals rate limiting with x-ratelimit-remaining: 0 and an epoch-seconds reset time. */
+function rateLimitResetMs(response: Response, now = Date.now()): number | undefined {
+  if (response.headers.get('x-ratelimit-remaining') !== '0') return undefined;
+  const resetSeconds = Number(response.headers.get('x-ratelimit-reset'));
+  return Number.isFinite(resetSeconds) ? Math.max(0, resetSeconds * 1000 - now) : undefined;
+}
+
 function httpError(response: Response, url: string): AppError {
   const { status } = response;
-  const retryable = RETRYABLE_STATUS.has(status);
-  const message =
-    status === 404
-      ? `GitHub returned 404 Not Found for the Shared Solutions index. The repository may have moved or been renamed.`
-      : status === 403 || status === 429
-        ? `GitHub is rate-limiting requests (HTTP ${status}). Try again in a few minutes.`
-        : `GitHub returned HTTP ${status}${retryable ? '; this is usually temporary, try again shortly.' : '.'}`;
+  const rateLimitWaitMs = rateLimitResetMs(response);
+  const rateLimited = status === 429 || (status === 403 && rateLimitWaitMs !== undefined);
+  const retryable = RETRYABLE_STATUS.has(status) || rateLimited;
+  const retryAfterMs = parseRetryAfter(response.headers.get('retry-after')) ?? rateLimitWaitMs;
+
+  let message: string;
+  if (rateLimited) {
+    const wait =
+      retryAfterMs === undefined ? 'a few minutes' : `${Math.ceil(retryAfterMs / 60_000)} min`;
+    message = `GitHub is rate-limiting requests (HTTP ${status}). Try again in ${wait}.`;
+  } else if (status === 401) {
+    message = 'GitHub rejected the access token (HTTP 401). Check GITHUB_TOKEN.';
+  } else if (status === 403) {
+    message = 'GitHub refused the request (HTTP 403).';
+  } else if (status === 404) {
+    message =
+      'GitHub returned 404 Not Found. The Shared Solutions repository may have moved or been renamed.';
+  } else {
+    message = `GitHub returned HTTP ${status}${retryable ? '; this is usually temporary, try again shortly.' : '.'}`;
+  }
   return new AppError('UPSTREAM_HTTP_ERROR', message, {
     retryable,
-    retryAfterMs: parseRetryAfter(response.headers.get('retry-after')),
+    retryAfterMs,
     details: { url, status },
   });
 }
@@ -98,20 +123,72 @@ function invalidResponse(reason: string, details: Record<string, unknown>): AppE
   );
 }
 
-export function createFetchText({
+/** A successful download, with the validators a cache needs. */
+export interface FreshResponse {
+  kind: 'fresh';
+  body: string;
+  etag: string | undefined;
+  /** From Cache-Control: how long the server says this body may be reused. */
+  maxAgeMs: number | undefined;
+}
+
+/** The server confirmed (HTTP 304) that the copy matching our ETag is still current. */
+export interface NotModifiedResponse {
+  kind: 'not-modified';
+  maxAgeMs: number | undefined;
+}
+
+export type ConditionalFetch = (
+  url: string,
+  options?: RequestOptions & { etag?: string },
+) => Promise<FreshResponse | NotModifiedResponse>;
+
+/** Text formats we accept: text/* and JSON (including vendor types like application/vnd.github+json). */
+const TEXTUAL_CONTENT_TYPE = /^(text\/|application\/([\w.-]+\+)?json\b)/i;
+
+/** Reads `max-age` from Cache-Control. `no-store` and `no-cache` mean "don't reuse without asking". */
+export function parseMaxAge(cacheControl: string | null): number | undefined {
+  if (cacheControl === null) return undefined;
+  const directives = cacheControl
+    .toLowerCase()
+    .split(',')
+    .map((d) => d.trim());
+  if (directives.includes('no-store') || directives.includes('no-cache')) return 0;
+  const maxAge = directives.find((d) => d.startsWith('max-age='));
+  const seconds = Number(maxAge?.slice('max-age='.length));
+  return maxAge !== undefined && Number.isFinite(seconds) && seconds >= 0
+    ? seconds * 1000
+    : undefined;
+}
+
+/**
+ * GETs a text resource with classification, validation and retries. Given an ETag it makes a
+ * conditional request (If-None-Match), and a 304 answer costs no body download at all.
+ */
+export function createConditionalFetch({
   logger,
   fetch: fetchImpl = fetch,
   timeoutMs = 5_000,
   maxBytes = 1_000_000,
   retry = {},
-}: FetchTextOptions): FetchText {
-  async function fetchOnce(url: string): Promise<string> {
+}: FetchTextOptions): ConditionalFetch {
+  async function fetchOnce(
+    url: string,
+    etag: string | undefined,
+    extraHeaders: Record<string, string>,
+  ): Promise<FreshResponse | NotModifiedResponse> {
     const signal = AbortSignal.timeout(timeoutMs);
     try {
-      const response = await fetchImpl(url, {
-        headers: { 'User-Agent': 'cc-solutions-mcp' },
-        signal,
-      });
+      const headers: Record<string, string> = { 'User-Agent': 'cc-solutions-mcp', ...extraHeaders };
+      if (etag !== undefined) headers['If-None-Match'] = etag;
+      const response = await fetchImpl(url, { headers, signal });
+      const maxAgeMs = parseMaxAge(response.headers.get('cache-control'));
+
+      // 304 is not "ok" (ok means 200-299), so it must be handled before the error check.
+      if (response.status === 304 && etag !== undefined) {
+        await discardBody(response);
+        return { kind: 'not-modified', maxAgeMs };
+      }
 
       if (!response.ok) {
         await discardBody(response);
@@ -119,7 +196,7 @@ export function createFetchText({
       }
 
       const contentType = response.headers.get('content-type') ?? '';
-      if (!contentType.startsWith('text/')) {
+      if (!TEXTUAL_CONTENT_TYPE.test(contentType)) {
         await discardBody(response);
         throw invalidResponse(`unexpected content type "${contentType || 'none'}"`, {
           url,
@@ -142,15 +219,15 @@ export function createFetchText({
         });
       }
       if (body.trim() === '') throw invalidResponse('empty body', { url });
-      return body;
+      return { kind: 'fresh', body, etag: response.headers.get('etag') ?? undefined, maxAgeMs };
     } catch (error) {
       if (isAppError(error)) throw error;
       throw classifyFetchFailure(error, url, timeoutMs) ?? error;
     }
   }
 
-  return (url) =>
-    withRetry(() => fetchOnce(url), {
+  return (url, options = {}) =>
+    withRetry(() => fetchOnce(url, options.etag, options.headers ?? {}), {
       attempts: retry.attempts ?? 3,
       baseDelayMs: retry.baseDelayMs ?? 250,
       maxDelayMs: retry.maxDelayMs ?? 2_000,
@@ -166,4 +243,14 @@ export function createFetchText({
           code: isAppError(error) ? error.code : undefined,
         }),
     });
+}
+
+/** Plain, uncached text fetching: always downloads. */
+export function createFetchText(fetchOptions: FetchTextOptions): FetchText {
+  const conditionalFetch = createConditionalFetch(fetchOptions);
+  return async (url, options) => {
+    const response = await conditionalFetch(url, options);
+    if (response.kind === 'not-modified') throw new Error(`Unexpected 304 for ${url}`);
+    return response.body;
+  };
 }

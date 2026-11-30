@@ -67,15 +67,36 @@ describe('withRetry', () => {
     assert.equal(calls, 1);
   });
 
-  it('prefers a requested delay, capped at the maximum', async () => {
+  it('waits exactly as long as the operation asks, when that fits the budget', async () => {
     const sleeps: number[] = [];
     let calls = 0;
-    await withRetry(() => (++calls < 3 ? Promise.reject(new Error('x')) : Promise.resolve()), {
+    await withRetry(() => (++calls < 2 ? Promise.reject(new Error('x')) : Promise.resolve()), {
       ...base,
       shouldRetry: () => true,
-      requestedDelayMs: () => (calls === 1 ? 300 : 60_000),
+      requestedDelayMs: () => 300,
       sleep: noSleep(sleeps),
     });
-    assert.deepEqual(sleeps, [300, 1000]);
+    assert.deepEqual(sleeps, [300]);
+  });
+
+  it('stops retrying when asked to wait longer than the maximum delay', async () => {
+    const sleeps: number[] = [];
+    let calls = 0;
+    await assert.rejects(
+      withRetry(
+        () => {
+          calls++;
+          return Promise.reject(new Error('rate limited'));
+        },
+        {
+          ...base,
+          shouldRetry: () => true,
+          requestedDelayMs: () => 60_000,
+          sleep: noSleep(sleeps),
+        },
+      ),
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(sleeps, []);
   });
 });

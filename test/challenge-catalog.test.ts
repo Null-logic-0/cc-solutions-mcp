@@ -64,4 +64,37 @@ describe('createChallengeCatalog', () => {
     await catalog.load();
     await assert.rejects(catalog.load(), (error) => error === bug);
   });
+
+  it('adds pages that exist in the repository but are missing from the README', async () => {
+    const { logger } = captureLogger();
+    const catalog = createChallengeCatalog({
+      fetchText: scripted(README),
+      logger,
+      listSolutionPages: () =>
+        Promise.resolve(['Solutions/challenge-wc.md', 'Solutions/challenge-echo-server.md']),
+    });
+    const { challenges } = await catalog.load();
+    assert.deepEqual(
+      challenges.map((c) => c.title),
+      ['Build your own wc Tool', 'Build your own Echo Server'],
+    );
+    assert.equal(
+      challenges[1]?.rawUrl,
+      'https://raw.githubusercontent.com/CodingChallengesFYI/SharedSolutions/main/Solutions/challenge-echo-server.md',
+    );
+  });
+
+  it('keeps working from the README alone when the page listing fails', async () => {
+    const { logger, entries } = captureLogger();
+    const catalog = createChallengeCatalog({
+      fetchText: scripted(README),
+      logger,
+      listSolutionPages: () =>
+        Promise.reject(new AppError('UPSTREAM_HTTP_ERROR', 'rate limited', { retryable: false })),
+    });
+    const { challenges, stale } = await catalog.load();
+    assert.equal(challenges.length, 1);
+    assert.equal(stale, false);
+    assert.ok(entries.some((e) => e.event === 'catalog.page_listing_unavailable'));
+  });
 });

@@ -6,7 +6,10 @@ export interface RetryOptions {
   baseDelayMs: number;
   maxDelayMs: number;
   shouldRetry: (error: unknown) => boolean;
-  /** A delay the failed operation asked for (e.g. HTTP Retry-After). Overrides backoff. */
+  /**
+   * A delay the failed operation asked for (e.g. HTTP Retry-After). Overrides backoff;
+   * a request longer than maxDelayMs ends the retries instead.
+   */
   requestedDelayMs?: (error: unknown) => number | undefined;
   onRetry?: (info: { attempt: number; delayMs: number; error: unknown }) => void;
   /** Injectable for tests. */
@@ -35,6 +38,9 @@ export async function withRetry<T>(
     } catch (error) {
       if (attempt >= options.attempts || !options.shouldRetry(error)) throw error;
       const requested = options.requestedDelayMs?.(error);
+      // Asked to wait longer than we're willing to? Fail now with that information,
+      // rather than retrying early (which would just be refused again).
+      if (requested !== undefined && requested > options.maxDelayMs) throw error;
       const delayMs = Math.min(
         options.maxDelayMs,
         requested ?? backoffDelay(attempt, options.baseDelayMs, options.maxDelayMs, options.random),
