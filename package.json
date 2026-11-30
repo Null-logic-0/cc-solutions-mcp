@@ -1,7 +1,7 @@
 {
   "name": "cc-solutions-mcp",
   "version": "1.0.0",
-  "description": "",
+  "description": "MCP server that helps AI coding agents find community solutions to Coding Challenges",
   "scripts": {
     "test": "node --test \"test/**/*.test.ts\"",
     "dev": "node src/index.ts",
@@ -31,5 +31,11 @@
     "oxlint-tsgolint": "^7.0.2009",
     "prettier": "3.10.1",
     "typescript": "^7.0.2"
+  },
+  "license": "MIT",
+  "author": "Luka Tchelidze",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Null-logic-0/cc-solutions-mcp.git"
   }
 }
